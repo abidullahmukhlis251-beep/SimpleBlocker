@@ -1,10 +1,12 @@
 package com.example.simpleblocker
 
+import android.Manifest
 import android.app.Activity
 import android.app.role.RoleManager
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.icu.text.SimpleDateFormat
 import android.icu.util.ULocale
 import android.os.Build
@@ -34,6 +36,12 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import java.util.Date
 
+private val CONTACT_BLOCK_PERMISSIONS = arrayOf(
+    Manifest.permission.READ_PHONE_STATE,
+    Manifest.permission.READ_CALL_LOG,
+    Manifest.permission.ANSWER_PHONE_CALLS
+)
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -51,6 +59,12 @@ private fun hasScreeningRole(context: Context): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
     val roleManager = context.getSystemService(RoleManager::class.java)
     return roleManager.isRoleHeld(RoleManager.ROLE_CALL_SCREENING)
+}
+
+private fun hasContactBlockPermissions(context: Context): Boolean {
+    return CONTACT_BLOCK_PERMISSIONS.all { perm ->
+        context.checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED
+    }
 }
 
 private fun formatPersianDateTime(timestamp: Long): String {
@@ -72,6 +86,7 @@ fun CallBlockerApp() {
     var contacts by remember { mutableStateOf(BlockerPrefs.getContacts(context)) }
     var blockedLogs by remember { mutableStateOf(BlockerPrefs.getBlockedLogs(context)) }
     var isDefaultBlocker by remember { mutableStateOf(hasScreeningRole(context)) }
+    var hasCallPermissions by remember { mutableStateOf(hasContactBlockPermissions(context)) }
 
     DisposableEffect(context) {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
@@ -89,6 +104,12 @@ fun CallBlockerApp() {
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
         isDefaultBlocker = hasScreeningRole(context)
+    }
+
+    val permissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        hasCallPermissions = hasContactBlockPermissions(context)
     }
 
     val contactPickerLauncher = rememberLauncherForActivityResult(
@@ -112,6 +133,34 @@ fun CallBlockerApp() {
         }
     }
 
+    val vcfPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val result = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    BlockerPrefs.importFromVcf(context, stream)
+                }
+                if (result != null) {
+                    contacts = result.first
+                    val addedCount = result.second
+                    scope.launch {
+                        val msg = if (addedCount > 0) {
+                            "$addedCount شماره جدید با موفقیت اضافه شد"
+                        } else {
+                            "شماره جدیدی در این فایل پیدا نشد"
+                        }
+                        snackbarHostState.showSnackbar(msg)
+                    }
+                }
+            } catch (e: Exception) {
+                scope.launch {
+                    snackbarHostState.showSnackbar("خطا در خواندن فایل VCF")
+                }
+            }
+        }
+    }
+
     Scaffold(
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
@@ -123,7 +172,15 @@ fun CallBlockerApp() {
                     )
                 },
                 actions = {
-                    if (selectedTab == 1 && blockedLogs.isNotEmpty()) {
+                    if (selectedTab == 0) {
+                        TextButton(
+                            onClick = {
+                                vcfPickerLauncher.launch(arrayOf("*/*"))
+                            }
+                        ) {
+                            Text("ورود VCF")
+                        }
+                    } else if (selectedTab == 1 && blockedLogs.isNotEmpty()) {
                         TextButton(
                             onClick = {
                                 BlockerPrefs.clearBlockedLogs(context)
@@ -178,6 +235,7 @@ fun CallBlockerApp() {
                     .padding(innerPadding)
                     .padding(16.dp),
                 isDefaultBlocker = isDefaultBlocker,
+                hasCallPermissions = hasCallPermissions,
                 isEnabled = isEnabled,
                 contacts = contacts,
                 onRequestRole = {
@@ -189,6 +247,9 @@ fun CallBlockerApp() {
                             )
                         }
                     }
+                },
+                onRequestCallPermissions = {
+                    permissionsLauncher.launch(CONTACT_BLOCK_PERMISSIONS)
                 },
                 onToggleEnabled = { checked ->
                     isEnabled = checked
@@ -223,15 +284,17 @@ fun CallBlockerApp() {
 private fun AllowedContactsTab(
     modifier: Modifier = Modifier,
     isDefaultBlocker: Boolean,
+    hasCallPermissions: Boolean,
     isEnabled: Boolean,
     contacts: List<AllowedContact>,
     onRequestRole: () -> Unit,
+    onRequestCallPermissions: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
     onRemoveContact: (String) -> Unit
 ) {
     Column(
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         if (!isDefaultBlocker && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             Card(
@@ -242,21 +305,45 @@ private fun AllowedContactsTab(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp),
+                        .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = "مجوز فیلتر تماس فعال نیست",
+                        text = "۱. مجوز فیلتر تماس ناشناس فعال نیست",
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                    Button(onClick = onRequestRole) {
+                        Text("فعال‌سازی فیلتر تماس")
+                    }
+                }
+            }
+        }
+
+        if (!hasCallPermissions) {
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.errorContainer
+                )
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "مجوز مسدودسازی مخاطبین گوشی فعال نیست",
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onErrorContainer
                     )
                     Text(
-                        text = "برای اینکه برنامه بتواند تماس‌ها را مسدود کند، ابتدا باید آن را به‌عنوان برنامه فیلتر تماس تایید کنید.",
+                        text = "برای اینکه تماسِ مخاطبین ذخیره‌شده (به‌جز لیست مجاز) هم مسدود شود، این مجوز را تایید کنید.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onErrorContainer
                     )
-                    Button(onClick = onRequestRole) {
-                        Text("فعال‌سازی مجوز")
+                    Button(onClick = onRequestCallPermissions) {
+                        Text("فعال‌سازی مجوز مخاطبین")
                     }
                 }
             }
@@ -312,7 +399,7 @@ private fun AllowedContactsTab(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "هنوز مخاطبی اضافه نشده است.\nدکمه «افزودن مخاطب» را بزنید.",
+                    text = "هنوز مخاطبی اضافه نشده است.\nاز دکمه «افزودن مخاطب» یا «ورود VCF» استفاده کنید.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
